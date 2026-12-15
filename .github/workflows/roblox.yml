@@ -1,1 +1,104 @@
-
+name: ReLeveled Cloud Executor
+run-name: ReLeveled cloud test ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: 'Luau for your own test place (public logs; no secrets)'
+        type: string
+        required: true
+        default: 'print("ReLeveled cloud ready", game.PlaceId, game.GameId)'
+      request_id:
+        description: 'Optional ReLeveled request identifier'
+        type: string
+        required: false
+        default: 'manual'
+permissions:
+  contents: read
+jobs:
+  execute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Execute Roblox Luau
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          LUAU_SOURCE: ${{ inputs.script }}
+        run: |
+          python3 - <<'PY'
+          import os, json, time, urllib.request, urllib.error, re
+          BASE = 'https://apis.roblox.com/cloud/v2/'
+          PLACE = 'universes/231333430/places/579905805'
+          KEY = os.environ.get('ROBLOX_API_KEY', '')
+          SOURCE = os.environ.get('LUAU_SOURCE', '')
+          console = []
+          def emit(value):
+              value = str(value)
+              if KEY:
+                  value = value.replace(KEY, '[REDACTED]')
+              value = ''.join(c for c in value if c in '\n\t' or ord(c) >= 32 and ord(c) != 127)
+              print('Roblox | ' + value.replace('\n', '\nRoblox | '), flush=True)
+              console.append(value[:2000])
+          def finish():
+              # A bounded public annotation lets the browser retrieve a console preview.
+              message = '\n'.join(console)
+              if len(message) > 7000:
+                  message = message[:7000] + '\n[Preview truncated; open GitHub logs.]'
+              message = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print('::notice file=.github/workflows/roblox.yml,line=1,title=ReLeveled console::' + message, flush=True)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def request(path, body=None):
+              req = urllib.request.Request(BASE + path, data=json.dumps(body).encode() if body is not None else None,
+                  headers={'x-api-key': KEY, 'Content-Type': 'application/json'})
+              try:
+                  with opener.open(req, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  raise RuntimeError(f'Roblox API HTTP {error.code}') from None
+          success = False
+          try:
+              if not KEY:
+                  raise RuntimeError('ROBLOX_API_KEY missing')
+              if not SOURCE.strip() or len(SOURCE.encode('utf-8')) > 12000:
+                  raise RuntimeError('Script must be nonempty and at most 12,000 UTF-8 bytes')
+              task = request(PLACE + '/luau-execution-session-tasks', {'script': SOURCE})
+              path = task['path']
+              if not re.fullmatch(re.escape(PLACE) + r'/versions/[A-Za-z0-9_-]+/luau-execution-sessions/[A-Za-z0-9_-]+/tasks/[A-Za-z0-9_-]+', path):
+                  raise RuntimeError('Unexpected Roblox task path')
+              last = None
+              for attempt in range(100):
+                  task = request(path)
+                  state = task.get('state')
+                  if state != last:
+                      emit('Status: ' + str(state))
+                      last = state
+                  if state in ('COMPLETE', 'FAILED', 'CANCELLED', 'CANCELED'):
+                      break
+                  time.sleep(3)
+              else:
+                  raise RuntimeError('Cloud test timed out')
+              logs_path = path + '/logs?view=FLAT'
+              from urllib.parse import quote
+              for page in range(10):
+                  logs = request(logs_path)
+                  for chunk in logs.get('luauExecutionSessionTaskLogs', []):
+                      for message in chunk.get('messages', []):
+                          emit(message if isinstance(message, str) else json.dumps(message, ensure_ascii=False))
+                  token = logs.get('nextPageToken')
+                  if not token:
+                      break
+                  logs_path = path + '/logs?view=FLAT&pageToken=' + quote(token, safe='')
+              emit('Result: ' + json.dumps(task.get('output', {}), ensure_ascii=False))
+              if state != 'COMPLETE':
+                  raise RuntimeError('Roblox execution did not complete successfully')
+              success = True
+          except Exception as error:
+              emit('Error: ' + str(error))
+          finally:
+              finish()
+          if not success:
+              raise SystemExit(1)
+          PY
